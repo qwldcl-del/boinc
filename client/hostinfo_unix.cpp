@@ -42,6 +42,10 @@
 #undef Always
 #include <dirent.h> //for opening /tmp/.X11-unix/
   // (There is a DirScanner class in BOINC, but it doesn't do what we want)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include "log_flags.h" // idle_detection_debug flag for verbose output
 #endif
 
@@ -49,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cctype>
 
 #include <sys/param.h>
 
@@ -2184,6 +2189,87 @@ const vector<string> X_display_values_initialize() {
     return display_values;
 }
 
+// Check if we can quickly connect to an X display.
+// Returns true if the display is reachable and appears to be an X server.
+// This prevents XOpenDisplay from hanging when connecting to non-X ports
+// (e.g., TensorFlow's tensorboard on port 6006).
+// Uses a short timeout to avoid long waits.
+//
+bool test_x_display_connection(const char* display_name) {
+    // Parse display name to extract host and display number
+    // Formats: :0, :0.0, localhost:0, 127.0.0.1:0
+    const char* colon = strchr(display_name, ':');
+    if (!colon) return false;
+
+    const char* display_num_str = colon + 1;
+    char* endptr = NULL;
+    int display_num = strtol(display_num_str, &endptr, 10);
+    if (display_num < 0 || display_num > 99) return false;
+
+    // Determine if this is a local (Unix socket) or remote (TCP) display
+    bool is_local = true;
+    size_t host_len = colon - display_name;
+    if (host_len > 0) {
+        // Check if host starts with '/' (Unix socket path) or contains '.'
+        // or is "localhost"
+        string host(display_name, host_len);
+        if (display_name[0] == '/' || host.find('.') != string::npos ||
+            host == "localhost") {
+            is_local = false;
+        }
+    }
+
+    // For local displays (Unix sockets), don't do TCP test
+    if (is_local) {
+        // Check if Unix socket exists
+        string socket_path = "/tmp/.X11-unix/X" + to_string(display_num);
+        struct stat st;
+        if (stat(socket_path.c_str(), &st) != 0) {
+            return false;
+        }
+        return true;
+    }
+
+    // For TCP displays, try to connect with a short timeout
+    // Default X11 port is 6000 + display number
+    int port = 6000 + display_num;
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return false;
+
+    // Set non-blocking mode with timeout
+    struct timeval timeout;
+    timeout.tv_sec = 1;  // 1 second timeout
+    timeout.tv_usec = 0;
+
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+
+    // Extract host string for connection
+    string host;
+    if (host_len > 0) {
+        host = string(display_name, host_len);
+    }
+
+    // Try to parse host as IP address first
+    if (host_len > 0 && isdigit(host[0])) {
+        addr.sin_addr.s_addr = inet_addr(host.c_str());
+    } else {
+        // For hostname or empty, try to connect to localhost
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+
+    int result = connect(sock, (struct sockaddr*)&addr, sizeof(addr));
+    close(sock);
+
+    return (result == 0);
+}
+
 // Ask X servers for user idle time (using XScreenSaver API)
 // Return min of idle times.
 // This function assumes that the boinc user has been
@@ -2221,6 +2307,18 @@ long xss_idle() {
 
         Display* disp = NULL;
         long display_idle_time = 0;
+
+        // Quickly test if the display is reachable before calling XOpenDisplay.
+        // This prevents hanging on non-X servers (e.g., TensorBoard on port 6006).
+        if (!test_x_display_connection(it->c_str())) {
+            if (log_flags.idle_detection_debug) {
+                msg_printf(NULL, MSG_INFO,
+                    "[idle_detection] DISPLAY '%s' connection test failed or timed out, skipping.",
+                    it->c_str()
+                );
+            }
+            continue;
+        }
 
         disp = XOpenDisplay(it->c_str());
         // XOpenDisplay may return NULL if there is no running X
